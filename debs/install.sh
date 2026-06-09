@@ -36,7 +36,7 @@ if [ 1 == 6 ]; then
 fi
 export DEBIAN_FRONTEND=noninteractive
 apt -y --allow-downgrades install ${WORKSPACE}/*.deb
-systemctl mask swap.target
+# systemctl mask swap.target
 systemctl enable cix_resume.service
 systemctl enable cix_resume_prepare.service
 rm -f /cix-gnome-core-1.43_arm64.deb
