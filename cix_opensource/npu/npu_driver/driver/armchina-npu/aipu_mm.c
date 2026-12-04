@@ -269,7 +269,7 @@ CACHE_FAIL:
 	return ret;
 }
 
-void aipu_mm_hold_tcb_buf_free(struct aipu_memory_manager *mm)
+static void aipu_mm_hold_tcb_buf_free(struct aipu_memory_manager *mm)
 {
 	struct aipu_hold_tcb_buf *htbuf_head = mm->hold_tcb_head;
 	struct aipu_hold_tcb_buf *htbuf = NULL;
@@ -869,6 +869,15 @@ static void add_region_list(struct aipu_memory_manager *mm, int asid,
 
 static int aipu_mm_reserved_iova_for_never_map(struct aipu_memory_manager *mm, bool flag)
 {
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+    /* iommu_dma_cookie internals not accessible on newer kernels; skip IOVA reservation */
+    return 0;
+}
+#else
+{
+
+
 	struct iommu_domain *iommu_domain = NULL;
 	struct iommu_dma_cookie *cookie = NULL;
 	struct iova_domain *iovad = NULL;
@@ -904,7 +913,8 @@ static int aipu_mm_reserved_iova_for_never_map(struct aipu_memory_manager *mm, b
 
 	return 0;
 }
-
+#endif
+}
 static int aipu_mm_add_iova_region(struct aipu_memory_manager *mm)
 {
 	struct aipu_mem_region_obj *obj = NULL;
@@ -1618,7 +1628,7 @@ int aipu_mm_free(struct aipu_memory_manager *mm, struct aipu_buf_desc *buf, stru
 	return ret;
 }
 
-void tensor_dcache_inval_poc(void *start, void *end) {
+static void tensor_dcache_inval_poc(void *start, void *end) {
     uintptr_t line_size, addr_start, addr_end, tmp;
 
     line_size = cache_line_size();

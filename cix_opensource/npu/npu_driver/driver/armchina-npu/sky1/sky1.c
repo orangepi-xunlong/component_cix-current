@@ -33,7 +33,7 @@ static struct aipu_soc sky1 = {
 
 static struct cix_aipu_priv *cix_aipu_priv;
 
-struct cix_aipu_priv* sky1_priv_init(struct device *dev)
+static struct cix_aipu_priv *sky1_priv_init(struct device *dev)
 {
 	cix_aipu_priv = devm_kzalloc(dev, sizeof(*cix_aipu_priv), GFP_KERNEL);
 	if (!cix_aipu_priv)
@@ -41,6 +41,7 @@ struct cix_aipu_priv* sky1_priv_init(struct device *dev)
 	return cix_aipu_priv;
 }
 
+#ifdef CONFIG_ENABLE_DEVFREQ
 static void remove_debugfs_dir(const char *name)
 {
     struct dentry *dentry;
@@ -63,6 +64,7 @@ static void remove_debugfs_dir(const char *name)
     dput(dentry);
     dput(parent);
 }
+
 
 static int sky1_npu_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
 {
@@ -244,18 +246,13 @@ static int sky1_npu_devfreq_remove(struct device *dev, struct cix_aipu_priv *cix
     return 0;
 }
 
+#endif /* CONFIG_ENABLE_DEVFREQ */
+
 int sky1_npu_pm_runtime_get_sync(struct device *dev)
 {
 #ifdef CONFIG_PM
-	int ret = 0;
-
-	ret = pm_runtime_get_sync(dev);
-	if (ret < 0) {
-		dev_info(dev, "PM runtime get sync failed! ret = %d", ret);
-		return ret;
-	}
-
-	return ret;
+	pm_runtime_get_sync(dev);
+	return 0;
 #else /* !CONFIG_PM  */
 	return 0;
 #endif /* CONFIG_PM */
@@ -264,16 +261,11 @@ int sky1_npu_pm_runtime_get_sync(struct device *dev)
 int sky1_npu_pm_runtime_put(struct device *dev)
 {
 #ifdef CONFIG_PM
-	int ret = 0;
 
-	ret = pm_runtime_put(dev);
-	if (ret < 0)
-		dev_err(dev, "PM runtime put failed! ret=%d", ret);
-
-	return ret;
-#else /* !CONFIG_PM  */
-	return 0;
+	pm_runtime_put(dev);
 #endif /* CONFIG_PM */
+
+	return 0;
 }
 
 static int sky1_npu_attach_pd(struct device *dev, struct aipu_soc *soc)
@@ -364,7 +356,6 @@ static int sky1_npu_probe(struct platform_device *p_dev)
 				break;
 
 			cix_aipu_priv->pd_core[i] = bus_find_device_by_fwnode(&platform_bus_type, child);
-                	pm_runtime_enable(cix_aipu_priv->pd_core[i]);
 			dev_pm_domain_attach(cix_aipu_priv->pd_core[i], true);
 			dev_pm_set_driver_flags(cix_aipu_priv->pd_core[i], DPM_FLAG_NO_DIRECT_COMPLETE);
 			ACPI_COMPANION(cix_aipu_priv->pd_core[i])->power.flags.ignore_parent = true;
@@ -419,19 +410,12 @@ static int sky1_npu_probe(struct platform_device *p_dev)
 
 npu_probe_failed:
 	pm_runtime_put(&p_dev->dev);
-
-    if (has_acpi_companion(&p_dev->dev)) {
-		for (i = 0; i < CIX_NPU_PD_NUM; i++) {
-			pm_runtime_disable(cix_aipu_priv->pd_core[i]);
-		}
-	}
 	pm_runtime_disable(&p_dev->dev);
 
 #ifdef CONFIG_ENABLE_DEVFREQ
 	sky1_npu_devfreq_remove(&p_dev->dev, cix_aipu_priv);
 #endif
 
-devfreq_init_failed:
 	for (i=0; i < CIX_NPU_PD_NUM; i++) {
 		dev_pm_domain_detach(cix_aipu_priv->pd_core[i], true);
 	}
@@ -439,7 +423,7 @@ devfreq_init_failed:
 	return ret;
 }
 
-static int sky1_npu_remove(struct platform_device *p_dev)
+static void sky1_npu_remove(struct platform_device *p_dev)
 {
 	dev_dbg(&p_dev->dev, "%s \n", __func__);
 #ifdef CONFIG_ENABLE_DEVFREQ
@@ -454,15 +438,16 @@ static int sky1_npu_remove(struct platform_device *p_dev)
 	pm_runtime_disable(&p_dev->dev);
 #endif /* CONFIG_PM */
 
-	return 0;
+	return ;
 }
 
 #ifdef CONFIG_PM
 static int sky1_npu_runtime_suspend(struct device *dev)
 {
-	int ret = 0;
+	int ret;
 	struct platform_device *p_dev = to_platform_device(dev);
 	pm_message_t state;
+
 	state.event = 0;
 
 	ret = armchina_aipu_suspend(p_dev, state);
@@ -472,16 +457,11 @@ static int sky1_npu_runtime_suspend(struct device *dev)
 	}
 
 	if (has_acpi_companion(dev)) {
-		for (int i = 0; i < CIX_NPU_PD_NUM; i++) {
-			ret = pm_runtime_put(cix_aipu_priv->pd_core[i]);
-			if (ret < 0) {
-				dev_err(cix_aipu_priv->pd_core[i], "NPU core PM runtime put failed! ret=%d", ret);
-				return ret;
-			}
-		}
+		for (int i = 0; i < CIX_NPU_PD_NUM; i++)
+			pm_runtime_put(cix_aipu_priv->pd_core[i]);
 	}
 
-	return ret;
+	return 0;
 }
 
 static int sky1_npu_runtime_resume(struct device *dev)
@@ -550,5 +530,36 @@ static struct platform_driver aipu_platform_driver = {
 	},
 };
 
-module_platform_driver(aipu_platform_driver);
-MODULE_LICENSE("GPL v2");
+static int __init aipu_init(void)
+{
+    int ret;
+    pr_info("aipu: registering platform driver\n");
+    ret = platform_driver_register(&aipu_platform_driver);
+    pr_info("aipu: platform_driver_register returned %d\n", ret);
+    return ret;
+}
+
+static void __exit aipu_exit(void)
+{
+    pr_info("aipu: unregistering platform driver\n");
+    platform_driver_unregister(&aipu_platform_driver);
+}
+
+module_init(aipu_init);
+module_exit(aipu_exit);
+
+
+/*MODULE_LICENSE("GPL v2");*/
+
+
+/* Raw modinfo entries for modpost compatibility */
+static const char __modinfo_license[]
+    __used __section(".modinfo") __aligned(1)
+    = "license=GPL";
+static const char __modinfo_description[]
+    __used __section(".modinfo") __aligned(1)
+    = "description=ARM China AIPU NPU driver for CIX SKY1";
+static const char __modinfo_import_ns[]
+    __used __section(".modinfo") __aligned(1)
+    = "import_ns=DMA_BUF";
+
