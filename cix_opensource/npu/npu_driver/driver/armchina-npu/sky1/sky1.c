@@ -320,104 +320,158 @@ static struct aipu_soc_operations sky1_ops = {
 	.is_aipu_irq = NULL,
 };
 
+
 static int sky1_npu_probe(struct platform_device *p_dev)
 {
 	int ret;
 	int i = 0;
+	int attached = 0;
+	int pd_core_pm_refs = 0;
+	bool parent_pm_ref = false;
 	u32 mask = 3;
 	struct fwnode_handle *child;
 
 	ret = device_property_read_u32(&p_dev->dev, "core_mask", &mask);
-	if (mask == 0x1)
-	{
+	if (mask == 0x1) {
 		CIX_NPU_PD_NUM = 1;
 	} else if ((mask == 0x0) || (mask == 0x2)) {
 		return 0;
 	}
 
-	dev_info(&p_dev->dev, "%s: NPU core num is %d\n", __func__, CIX_NPU_PD_NUM);
+	dev_info(&p_dev->dev, "%s: NPU core num is %d\n",
+		 __func__, CIX_NPU_PD_NUM);
 
 	sky1_priv_init(&p_dev->dev);
-
 	sky1.priv = cix_aipu_priv;
 	dev_set_drvdata(&p_dev->dev, cix_aipu_priv);
 
-    if (has_acpi_companion(&p_dev->dev)) {
-#ifdef	CONFIG_ACPI
-	p_dev->dev.power.ignore_children = true;
-        fwnode_for_each_child_node(p_dev->dev.fwnode, child) {
-		if (is_acpi_data_node(child)) {
-			continue;
-        	}
-        	if (!strncmp(acpi_device_bid(to_acpi_device_node(child)),
-                	 NPU_CORE_ACPI_NAME_PREFIX, ACPI_NAMESEG_SIZE - 1)) {
+	if (has_acpi_companion(&p_dev->dev)) {
+#ifdef CONFIG_ACPI
+		p_dev->dev.power.ignore_children = true;
 
-			if (i == CIX_NPU_PD_NUM)
+		fwnode_for_each_child_node(p_dev->dev.fwnode, child) {
+			if (is_acpi_data_node(child))
+				continue;
+
+			if (strncmp(acpi_device_bid(to_acpi_device_node(child)),
+				    NPU_CORE_ACPI_NAME_PREFIX,
+				    ACPI_NAMESEG_SIZE - 1))
+				continue;
+
+			if (i >= CIX_NPU_PD_NUM)
 				break;
 
-			cix_aipu_priv->pd_core[i] = bus_find_device_by_fwnode(&platform_bus_type, child);
-			dev_pm_domain_attach(cix_aipu_priv->pd_core[i], true);
-			dev_pm_set_driver_flags(cix_aipu_priv->pd_core[i], DPM_FLAG_NO_DIRECT_COMPLETE);
+			cix_aipu_priv->pd_core[i] =
+				bus_find_device_by_fwnode(&platform_bus_type,
+							  child);
+			if (!cix_aipu_priv->pd_core[i]) {
+				ret = -ENODEV;
+				dev_err(&p_dev->dev,
+					"could not find pd_core[%d]\n", i);
+				goto npu_probe_failed;
+			}
+
+			ret = dev_pm_domain_attach(cix_aipu_priv->pd_core[i],
+						   true);
+			if (ret) {
+				dev_err(&p_dev->dev,
+					"attach pd_core[%d] failed: %d\n",
+					i, ret);
+				put_device(cix_aipu_priv->pd_core[i]);
+				cix_aipu_priv->pd_core[i] = NULL;
+				goto npu_probe_failed;
+			}
+			attached++;
+
+			if (!pm_runtime_enabled(cix_aipu_priv->pd_core[i])) {
+				pm_runtime_enable(cix_aipu_priv->pd_core[i]);
+				cix_aipu_priv->pd_core_pm_enabled[i] = true;
+			}
+
+			dev_pm_set_driver_flags(cix_aipu_priv->pd_core[i],
+						DPM_FLAG_NO_DIRECT_COMPLETE);
 			ACPI_COMPANION(cix_aipu_priv->pd_core[i])->power.flags.ignore_parent = true;
 
-                	i++;
-            	}
-        }
+			i++;
+		}
 #endif
-    } else {
+	} else {
 		ret = sky1_npu_attach_pd(&p_dev->dev, &sky1);
 		if (ret) {
-			dev_err(&p_dev->dev, "aipu attach pd failed, ret: %d\n", ret);
+			dev_err(&p_dev->dev,
+				"aipu attach pd failed, ret: %d\n", ret);
 			return ret;
 		}
-    }
+	}
 
 #ifdef CONFIG_ENABLE_DEVFREQ
 	ret = sky1_npu_devfreq_init(&p_dev->dev, cix_aipu_priv);
 	if (ret) {
-		dev_err(&p_dev->dev, "aipu devfreq init failed, ret: %d\n", ret);
-		goto devfreq_init_failed;
+		dev_err(&p_dev->dev,
+			"aipu devfreq init failed, ret: %d\n", ret);
+		goto npu_probe_failed;
 	}
 #endif
 
 #ifdef CONFIG_PM
 	pm_runtime_get_noresume(&p_dev->dev);
 	pm_runtime_set_active(&p_dev->dev);
-    pm_runtime_enable(&p_dev->dev);
-#endif /* CONFIG_PM */
+	pm_runtime_enable(&p_dev->dev);
+	parent_pm_ref = true;
+#endif
 
-    if (has_acpi_companion(&p_dev->dev)) {
-		for (i = 0; i < CIX_NPU_PD_NUM; i++) {
+	if (has_acpi_companion(&p_dev->dev)) {
+		for (i = 0; i < attached; i++) {
 			ret = pm_runtime_resume_and_get(cix_aipu_priv->pd_core[i]);
-			if (ret < 0)
+			if (ret < 0) {
+				dev_err(&p_dev->dev,
+					"resume_and_get for pd_core[%d] failed: %d\n",
+					i, ret);
 				goto npu_probe_failed;
+			}
+			pd_core_pm_refs++;
 		}
-    }
+	}
 
-    ret = armchina_aipu_probe(p_dev, &sky1, &sky1_ops);
-    if (ret) {
-		dev_err(&p_dev->dev, "aipu real probe failed, ret: %d\n", ret);
+	ret = armchina_aipu_probe(p_dev, &sky1, &sky1_ops);
+	if (ret) {
+		dev_err(&p_dev->dev,
+			"aipu real probe failed, ret: %d\n", ret);
 		goto npu_probe_failed;
 	}
 
-	dev_err(&p_dev->dev, "%s: armchina_aipu_probe done\n", __func__); //TODO dbg
 
 #ifdef CONFIG_PM
-    sky1_npu_pm_runtime_put(&p_dev->dev);
-#endif /* CONFIG_PM */
-
-    return 0;
+	sky1_npu_pm_runtime_put(&p_dev->dev);
+#endif
+	return 0;
 
 npu_probe_failed:
-	pm_runtime_put(&p_dev->dev);
-	pm_runtime_disable(&p_dev->dev);
+	while (pd_core_pm_refs > 0) {
+		pd_core_pm_refs--;
+		pm_runtime_put(cix_aipu_priv->pd_core[pd_core_pm_refs]);
+	}
+
+#ifdef CONFIG_PM
+	if (parent_pm_ref) {
+		pm_runtime_put(&p_dev->dev);
+		pm_runtime_disable(&p_dev->dev);
+	}
+#endif
 
 #ifdef CONFIG_ENABLE_DEVFREQ
 	sky1_npu_devfreq_remove(&p_dev->dev, cix_aipu_priv);
 #endif
 
-	for (i=0; i < CIX_NPU_PD_NUM; i++) {
-		dev_pm_domain_detach(cix_aipu_priv->pd_core[i], true);
+	while (attached > 0) {
+		attached--;
+		if (cix_aipu_priv->pd_core_pm_enabled[attached]) {
+			pm_runtime_disable(cix_aipu_priv->pd_core[attached]);
+			cix_aipu_priv->pd_core_pm_enabled[attached] = false;
+		}
+		dev_pm_domain_detach(cix_aipu_priv->pd_core[attached], true);
+		put_device(cix_aipu_priv->pd_core[attached]);
+		cix_aipu_priv->pd_core[attached] = NULL;
 	}
 
 	return ret;
@@ -425,22 +479,38 @@ npu_probe_failed:
 
 static void sky1_npu_remove(struct platform_device *p_dev)
 {
-	dev_dbg(&p_dev->dev, "%s \n", __func__);
+	int i;
+
+	dev_dbg(&p_dev->dev, "%s\n", __func__);
+
+	armchina_aipu_remove(p_dev);
+
 #ifdef CONFIG_ENABLE_DEVFREQ
 	sky1_npu_devfreq_remove(&p_dev->dev, cix_aipu_priv);
 #endif
 
-	armchina_aipu_remove(p_dev);
+	if (has_acpi_companion(&p_dev->dev)) {
+		for (i = 0; i < CIX_NPU_PD_NUM; i++) {
+			if (!cix_aipu_priv->pd_core[i])
+				continue;
 
-	sky1_npu_detach_pd(&p_dev->dev, &sky1);
+			if (cix_aipu_priv->pd_core_pm_enabled[i]) {
+				pm_runtime_disable(cix_aipu_priv->pd_core[i]);
+				cix_aipu_priv->pd_core_pm_enabled[i] = false;
+			}
+
+			dev_pm_domain_detach(cix_aipu_priv->pd_core[i], true);
+			put_device(cix_aipu_priv->pd_core[i]);
+			cix_aipu_priv->pd_core[i] = NULL;
+		}
+	} else {
+		sky1_npu_detach_pd(&p_dev->dev, &sky1);
+	}
 
 #ifdef CONFIG_PM
 	pm_runtime_disable(&p_dev->dev);
-#endif /* CONFIG_PM */
-
-	return ;
+#endif
 }
-
 #ifdef CONFIG_PM
 static int sky1_npu_runtime_suspend(struct device *dev)
 {
